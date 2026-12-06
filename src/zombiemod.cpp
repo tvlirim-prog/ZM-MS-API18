@@ -62,6 +62,7 @@ static void ZM_NightfallZombieHit(CCSPlayerController* attacker, CCSPlayerPawn* 
 void ZM_SetupCTeams();
 void ZM_ResetHumanModelCache();
 bool ZM_IsTeamAlive(int iTeamNum);
+static void ZM_RemoveZombieRedVision(int slot);
 
 EZMRoundState g_ZMRoundState = EZMRoundState::ROUND_START;
 static bool g_bRespawnEnabled = true;
