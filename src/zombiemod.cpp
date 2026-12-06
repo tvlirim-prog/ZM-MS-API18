@@ -2118,6 +2118,28 @@ static CHandle<CCSCustomHudLayout> g_hNightfallLayout;
 static int g_NightfallPage[MAX_PLAYERS] = {};
 static int g_NightfallHitEpoch[MAX_PLAYERS] = {};
 static int g_NightfallInfectionEpoch[MAX_PLAYERS] = {};
+static CHandle<CBaseEntity> g_hNightfallExtraWeapon[MAX_PLAYERS];
+static float g_flNightfallExtraWeaponDamage[MAX_PLAYERS] = {};
+
+struct NightfallExtraWeapon_t
+{
+    const char* name;
+    const char* donorClass;
+    const char* modelPath;
+    int price;
+    int damage;
+};
+
+static const NightfallExtraWeapon_t g_NightfallExtraWeapons[] = {
+    {"ANNABELLE", "weapon_ssg08", "models/weapons/weapon_annabelle/weapon_annabelle.vmdl", 35, 220},
+    {"PULSE AR2", "weapon_galilar", "models/weapons/weapon_ar2/weapon_ar2.vmdl", 40, 110},
+    {"HUNTER CROSSBOW", "weapon_p90", "models/weapons/weapon_crossbow/weapon_crossbow.vmdl", 35, 300},
+    {"RANGER DMR", "weapon_g3sg1", "models/weapons/weapon_dmr/weapon_dmr.vmdl", 40, 125},
+    {"IMPULSE PISTOL", "weapon_bizon", "models/weapons/weapon_ipistol/weapon_ipistol.vmdl", 25, 90},
+    {"COMBINE MP7", "weapon_mp7", "models/weapons/weapon_mp7_hl/weapon_mp7_hl.vmdl", 25, 70},
+    {"LAMBDA SG556", "weapon_sg556", "models/weapons/weapon_sg556_custom/weapon_sg556_custom.vmdl", 35, 100},
+    {"SPAS-12", "weapon_nova", "models/weapons/weapon_spas12/weapon_spas12.vmdl", 35, 250}
+};
 static float g_NightfallLastHitTime[MAX_PLAYERS] = {};
 
 static CHandle<CCSPlayerController> g_observed[MAX_PLAYERS];
@@ -2139,6 +2161,8 @@ static void ZM_NightfallOnClientJoin(int slot)
     g_ZMAdrenalineExpires[slot]=0.f;
     g_NightfallHitEpoch[slot]++;
     g_NightfallInfectionEpoch[slot]++;
+    g_hNightfallExtraWeapon[slot].Set(nullptr);
+    g_flNightfallExtraWeaponDamage[slot]=0.f;
 }
 
 static void ZM_AccountAction(CCSPlayerController* p, const char* action)
@@ -2164,7 +2188,7 @@ static int ZM_NightfallCount(EZMMenu page,CCSPlayerController* player=nullptr)
         case EZMMenu::Zombie: return 5 + ZM_MenuRole(player);
         case EZMMenu::GunCategories: return 2;
         case EZMMenu::Guns: return 8;
-        case EZMMenu::ExtraWeapons: return 8;
+        case EZMMenu::ExtraWeapons: return 17;
         case EZMMenu::Pistols: return 6;
         case EZMMenu::HumanItems: return 8;
         case EZMMenu::Admin: return 7;
@@ -2225,7 +2249,12 @@ static std::string ZM_NightfallEntry(EZMMenu page,int index,CCSPlayerController*
         case EZMMenu::Zombie:return index < 5 ? zombie[index] : index == 5 ? "VIP MENU" : "ADMIN MENU";
         case EZMMenu::GunCategories:return categories[index];
         case EZMMenu::Guns:return guns[index];
-        case EZMMenu::ExtraWeapons:return extras[index];
+        case EZMMenu::ExtraWeapons:
+            if(index<8)return extras[index];
+            if(index<16)return std::string(g_NightfallExtraWeapons[index-8].name)+" - $"+
+                std::to_string(g_NightfallExtraWeapons[index-8].price)+" / "+
+                std::to_string(g_NightfallExtraWeapons[index-8].damage)+" DMG";
+            return "ROCKET RPG - $50 / 1000 DMG [PROJECTILE SUPPORT REQUIRED]";
         case EZMMenu::Pistols:return pistols[index];
         case EZMMenu::HumanItems:return humanItems[index];
         case EZMMenu::ZombieItems:return zombieItems[index];
@@ -2513,6 +2542,8 @@ static void ZM_NightfallStartRound()
         g_NightfallPage[i]=0;
         g_NightfallHitEpoch[i]++;
         g_NightfallInfectionEpoch[i]++;
+        g_hNightfallExtraWeapon[i].Set(nullptr);
+        g_flNightfallExtraWeaponDamage[i]=0.f;
         g_ZMUnlimitedClip[i]=false;
         g_ZMNoRecoil[i]=false;
         g_ZMRifleChosen[i]=false;
@@ -2778,6 +2809,79 @@ static float ZM_SpecialItemThink()
     }
     return 0.12f;
 }
+static bool ZM_BuyNightfallExtraWeapon(CCSPlayerController* p, int num)
+{
+    if(!ZM_Allowed(p,false)) return false;
+    const int slot=p->GetPlayerSlot();
+    if(slot<0 || slot>=MAX_PLAYERS) return false;
+
+    // The Lambda RPG asset has a projectile model, but native projectile and
+    // shot-cooldown behavior have not been implemented; keep it unavailable.
+    if(num==17)
+    {
+        ClientPrint(p,HUD_PRINTTALK,ZM_PREFIX "Rocket RPG is disabled until native projectile support is ready.");
+        return false;
+    }
+    if(num<9 || num>16) return false;
+    if(g_ZMRifleChosen[slot])
+    {
+        ClientPrint(p,HUD_PRINTTALK,ZM_PREFIX "You have already selected a rifle or extra weapon this round.");
+        ZM_UserAudioOne(p,"zmms.audio.ui.no");
+        return false;
+    }
+
+    const auto& item=g_NightfallExtraWeapons[num-9];
+    if(!g_cvarZMFreeRoundGuns.Get() && !ZM_CanPay(p,item.price)) return false;
+    const WeaponInfo_t* info=FindWeaponInfoByClass(item.donorClass);
+    if(!info || !g_pZRWeaponConfig || !g_pZRWeaponConfig->FindWeapon(item.donorClass))
+    {
+        ClientPrint(p,HUD_PRINTTALK,ZM_PREFIX "This extra weapon is disabled in the server weapon configuration.");
+        return false;
+    }
+
+    auto* pawn=p->GetPlayerPawn();
+    auto* items=pawn?pawn->m_pItemServices():nullptr;
+    auto* weapons=pawn?pawn->m_pWeaponServices():nullptr;
+    if(!pawn || !items || !weapons || !weapons->m_hMyWeapons()) return false;
+    for(const auto& handle:*weapons->m_hMyWeapons())
+    {
+        CBasePlayerWeapon* old=handle.Get();
+        if(old && old->GetWeaponVData() && old->GetWeaponVData()->m_GearSlot()==GEAR_SLOT_RIFLE)
+        {
+            weapons->DropWeapon(old);
+            break;
+        }
+    }
+
+    CBasePlayerWeapon* weapon=items->GiveNamedItemAws(item.donorClass);
+    if(!weapon)
+    {
+        ClientPrint(p,HUD_PRINTTALK,ZM_PREFIX "Could not equip. No money charged.");
+        return false;
+    }
+
+    weapon->SetModel(item.modelPath);
+    g_hNightfallExtraWeapon[slot].Set(weapon);
+    g_flNightfallExtraWeaponDamage[slot]=static_cast<float>(item.damage);
+    g_ZMRifleChosen[slot]=true;
+    if(!g_cvarZMFreeRoundGuns.Get())
+        p->m_pInGameMoneyServices->m_iAccount=p->m_pInGameMoneyServices->m_iAccount-item.price;
+    ClientPrint(p,HUD_PRINTTALK,ZM_PREFIX "Equipped %s for $%d (%d damage per hit).",
+        item.name,item.price,item.damage);
+    return true;
+}
+
+void ZM_NightfallApplyExtraWeaponDamage(CCSPlayerController* attacker, CTakeDamageInfo* damageInfo)
+{
+    if(!attacker || !damageInfo) return;
+    const int slot=attacker->GetPlayerSlot();
+    if(slot<0 || slot>=MAX_PLAYERS) return;
+    CBaseEntity* purchasedWeapon=g_hNightfallExtraWeapon[slot].Get();
+    if(!purchasedWeapon || damageInfo->m_hAbility.Get()!=purchasedWeapon) return;
+    if(g_flNightfallExtraWeaponDamage[slot]>0.f)
+        damageInfo->m_flDamage=g_flNightfallExtraWeaponDamage[slot];
+}
+
 static void ZM_BuyItem(CCSPlayerController* p, bool zombie, int num)
 {
     if(!ZM_Allowed(p,zombie))return;
@@ -2953,7 +3057,11 @@ static void ZM_Select(CCSPlayerController* p,int num)
             else if(num==2)ZM_ShowMenu(p,EZMMenu::Pistols);
             return;
         case EZMMenu::ExtraWeapons:
-            if(ZM_BuyGun(p,true,num+4))ZM_ShowMenu(p,EZMMenu::Pistols);
+            if(num<=8)
+            {
+                if(ZM_BuyGun(p,true,num+4))ZM_ShowMenu(p,EZMMenu::Pistols);
+            }
+            else if(ZM_BuyNightfallExtraWeapon(p,num)) ZM_ShowMenu(p,EZMMenu::Pistols);
             return;
         case EZMMenu::Guns:
             if(ZM_BuyGun(p,true,num))ZM_ShowMenu(p,EZMMenu::Pistols);
