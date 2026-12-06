@@ -30,6 +30,7 @@
 #include "entity/customhudlayout.h"
 #include "entity/cparticlesystem.h"
 #include "entity/cteam.h"
+#include "entity/lights.h"
 #include "entity/services.h"
 #include "eventlistener.h"
 #include "hud_manager.h"
@@ -67,6 +68,7 @@ static bool g_bRespawnEnabled = true;
 static CHandle<CBaseEntity> g_hRespawnToggler;
 static CHandle<CTeam> g_hTeamCT;
 static CHandle<CTeam> g_hTeamT;
+static CHandle<CBarnLight> g_hZombieRedVisionLights[64];
 
 // NIGHTFALL V6 special infection rounds. Engine owns damage and win conditions.
 enum class ZMSpecialRound { NONE, DEMON, NEMESIS, GHOUL, SWARM };
@@ -325,6 +327,8 @@ void ZM_OnRoundPrestart(IGameEvent* pEvent)
 	g_ZMRoundState = EZMRoundState::ROUND_START;
 	ZMMS_ResetRound();
 	ZM_ToggleRespawn(true, true);
+	for (int slot = 0; slot < 64; ++slot)
+		ZM_RemoveZombieRedVision(slot);
 
 	if (!GetGlobals())
 		return;
@@ -601,6 +605,137 @@ void ZM_StripAndGiveKnife(CCSPlayerPawn* pPawn)
 	}
 }
 
+
+static void ZM_RemoveZombieRedVision(int slot)
+{
+	if (slot < 0 || slot >= 64)
+		return;
+
+	if (CBarnLight* pLight = g_hZombieRedVisionLights[slot].Get())
+		pLight->Remove();
+	g_hZombieRedVisionLights[slot].Set(nullptr);
+}
+
+static void ZM_EnsureZombieRedVision(CCSPlayerPawn* pPawn, int slot)
+{
+	if (!pPawn || slot < 0 || slot >= 64 || g_hZombieRedVisionLights[slot].Get())
+		return;
+
+	CEntityKeyValues* pKeyValues = g_pEntitySystem->CreateEntityKeyValues();
+	pKeyValues->SetBool("enabled", true);
+	pKeyValues->SetColor("color", Color(255, 32, 24));
+	pKeyValues->SetFloat("brightness", 1.0f);
+	pKeyValues->SetFloat("range", 850.0f);
+	pKeyValues->SetFloat("soft_x", 1.0f);
+	pKeyValues->SetFloat("soft_y", 1.0f);
+	pKeyValues->SetFloat("skirt", 0.7f);
+	pKeyValues->SetFloat("skirt_near", 0.25f);
+	pKeyValues->SetVector("size_params", Vector(80.0f, 80.0f, 0.02f));
+	pKeyValues->SetInt("castshadows", 0);
+	pKeyValues->SetInt("directlight", 3);
+
+	CBarnLight* pLight = g_pEntitySystem->SpawnEntityByClassname<CBarnLight>("light_barn", pKeyValues);
+	if (!pLight)
+		return;
+
+	// Attach a local red-radius light at the zombie's eye level. It is ordinary
+	// world lighting, so walls still block it; this does not create a through-wall glow.
+	Vector origin = pPawn->GetAbsOrigin();
+	origin.z += 64.0f;
+	QAngle angles = pPawn->m_angEyeAngles();
+	pLight->Teleport(&origin, &angles, nullptr);
+	pLight->SetParent(pPawn);
+	pLight->AcceptInput("SetParentAttachmentMaintainOffset", "eyes");
+	g_hZombieRedVisionLights[slot].Set(pLight);
+}
+
+static void ZM_SetZombieKnifeViewmodelHidden(CCSPlayerPawn* pPawn, bool hidden)
+{
+	if (!pPawn)
+		return;
+
+	CCSPlayer_WeaponServices* pWeaponServices = pPawn->m_pWeaponServices();
+	if (pWeaponServices)
+	{
+		CUtlVector<CHandle<CBasePlayerWeapon>>* weapons = pWeaponServices->m_hMyWeapons();
+		FOR_EACH_VEC(*weapons, i)
+		{
+			CBasePlayerWeapon* pWeapon = (*weapons)[i].Get();
+			if (!pWeapon || !pWeapon->GetWeaponVData() || pWeapon->GetWeaponVData()->m_GearSlot() != GEAR_SLOT_KNIFE)
+				continue;
+
+			CBaseModelEntity* pWeaponModel = static_cast<CBaseModelEntity*>(pWeapon);
+			Color weaponColor = pWeaponModel->m_clrRender();
+			pWeaponModel->m_clrRender = Color(weaponColor.r(), weaponColor.g(), weaponColor.b(), hidden ? 0 : 255);
+		}
+	}
+
+	// CS2 keeps the first-person viewmodel in CCSPlayer_ViewModelServices,
+	// separately from the world weapon model. Match it to its knife so the
+	// zombie keeps the arms but the knife itself is hidden.
+	static const int viewModelServicesOffset = schema::GetOffset(
+		"CCSPlayerPawnBase", hash_32_fnv1a_const("CCSPlayerPawnBase"),
+		"m_pViewModelServices", hash_32_fnv1a_const("m_pViewModelServices")).offset;
+	void* pViewModelServices = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pPawn) + viewModelServicesOffset);
+	if (!pViewModelServices)
+		return;
+
+	static const int viewModelsOffset = schema::GetOffset(
+		"CCSPlayer_ViewModelServices", hash_32_fnv1a_const("CCSPlayer_ViewModelServices"),
+		"m_hViewModel", hash_32_fnv1a_const("m_hViewModel")).offset;
+	auto* viewModels = reinterpret_cast<CHandle<CBaseEntity>*>(reinterpret_cast<uintptr_t>(pViewModelServices) + viewModelsOffset);
+
+	static const int viewModelWeaponOffset = schema::GetOffset(
+		"CBaseViewModel", hash_32_fnv1a_const("CBaseViewModel"),
+		"m_hWeapon", hash_32_fnv1a_const("m_hWeapon")).offset;
+	for (int i = 0; i < 3; ++i)
+	{
+		CBaseEntity* pViewModelEntity = viewModels[i].Get();
+		if (!pViewModelEntity)
+			continue;
+
+		auto* hViewModelWeapon = reinterpret_cast<CHandle<CBasePlayerWeapon>*>(
+			reinterpret_cast<uintptr_t>(pViewModelEntity) + viewModelWeaponOffset);
+		CBasePlayerWeapon* pViewModelWeapon = hViewModelWeapon->Get();
+		if (!pViewModelWeapon || !pViewModelWeapon->GetWeaponVData() ||
+			pViewModelWeapon->GetWeaponVData()->m_GearSlot() != GEAR_SLOT_KNIFE)
+			continue;
+
+		CBaseModelEntity* pViewModel = static_cast<CBaseModelEntity*>(pViewModelEntity);
+		Color viewModelColor = pViewModel->m_clrRender();
+		pViewModel->m_clrRender = Color(viewModelColor.r(), viewModelColor.g(), viewModelColor.b(), hidden ? 0 : 255);
+	}
+}
+
+static void ZM_StartZombiePresentationTimer(CCSPlayerController* pController)
+{
+	ZEPlayer* pZEPlayer = pController ? pController->GetZEPlayer() : nullptr;
+	if (!pZEPlayer)
+		return;
+
+	ZEPlayerHandle hPlayer = pZEPlayer->GetHandle();
+	CTimer::Create(0.1f, TIMERFLAG_MAP | TIMERFLAG_ROUND, [hPlayer]() {
+		if (!hPlayer.IsValid() || !hPlayer.Get()->IsInfected())
+		{
+			if (hPlayer.IsValid())
+				ZM_RemoveZombieRedVision(hPlayer.GetPlayerSlot());
+			return -1.0f;
+		}
+
+		CCSPlayerController* pZombie = CCSPlayerController::FromSlot(hPlayer.GetPlayerSlot());
+		CCSPlayerPawn* pPawn = pZombie ? pZombie->GetPlayerPawn() : nullptr;
+		if (!pPawn || !pPawn->IsAlive() || pPawn->m_iTeamNum() != CS_TEAM_T)
+		{
+			ZM_RemoveZombieRedVision(hPlayer.GetPlayerSlot());
+			return 0.25f;
+		}
+
+		ZM_SetZombieKnifeViewmodelHidden(pPawn, true);
+		ZM_EnsureZombieRedVision(pPawn, hPlayer.GetPlayerSlot());
+		return 0.25f;
+	});
+}
+
 void ZM_Cure(CCSPlayerController* pTargetController)
 {
 	if (pTargetController->m_iTeamNum() == CS_TEAM_T)
@@ -616,6 +751,8 @@ void ZM_Cure(CCSPlayerController* pTargetController)
 		return;
 
 	g_pZRPlayerClassManager->ApplyPreferredOrDefaultHumanClass(pTargetPawn);
+	ZM_RemoveZombieRedVision(pTargetController->GetPlayerSlot());
+	ZM_SetZombieKnifeViewmodelHidden(pTargetPawn, false);
 }
 
 float ZM_MoanTimer(ZEPlayerHandle hPlayer)
@@ -718,7 +855,7 @@ void ZM_Infect(CCSPlayerController* pAttackerController, CCSPlayerController* pV
 	}
 	ZM_CheckTeamWinConditions(CS_TEAM_T);
 
-	ZM_FakePlayerDeath(pAttackerController, pVictimController, "knife", bDontBroadcast); // or any other killicon
+	ZM_FakePlayerDeath(pAttackerController, pVictimController, "world", bDontBroadcast); // Keep the killer attribution but use the skull/world killfeed icon.
 
 	CCSPlayerPawn* pVictimPawn = (CCSPlayerPawn*)pVictimController->GetPawn();
 	if (!pVictimPawn)
@@ -765,6 +902,7 @@ void ZM_Infect(CCSPlayerController* pAttackerController, CCSPlayerController* pV
 	if (pZEPlayer && !pZEPlayer->IsInfected())
 	{
 		pZEPlayer->SetInfectState(true);
+		ZM_StartZombiePresentationTimer(pVictimController);
 		if (wasHuman && !bDontBroadcast)
 		{
 			if (ZM_NightfallReady())
@@ -821,6 +959,7 @@ void ZM_InfectMotherZombie(CCSPlayerController* pVictimController, std::vector<S
 
 	if (!pZEPlayer) return;
 	pZEPlayer->SetInfectState(true);
+	ZM_StartZombiePresentationTimer(pVictimController);
 	if (ZM_NightfallReady())
 		ZM_NightfallNotifyInfection(pVictimController);
 	else
