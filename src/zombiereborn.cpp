@@ -1697,6 +1697,10 @@ bool ZR_Hook_OnTakeDamage_Alive(CTakeDamageInfo* pInfo, CCSPlayerPawn* pVictimPa
 		return true; // nullify the damage
 	}
 
+    if (pAttackerController && pAttackerPawn->m_iTeamNum() == CS_TEAM_CT &&
+        pVictimPawn->m_iTeamNum() == CS_TEAM_T)
+        ZM_NightfallApplyExtraWeaponDamage(pAttackerController, pInfo);
+
 	if (g_cvarGroanChance.Get() && pVictimPawn->m_iTeamNum() == CS_TEAM_T && (rand() % g_cvarGroanChance.Get()) == 1)
 		pVictimPawn->EmitSound("zr.amb.zombie_pain");
 
