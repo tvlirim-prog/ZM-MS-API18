@@ -215,6 +215,7 @@ static bool g_visionOff[MAX_PLAYERS]{};
 static bool g_safe = false;
 bool ZM_IsMenuOpen(int slot);
 static void StartPaidWeaponSystem();
+static void ZM_ClearPaidShots();
 static void ZM_PrecacheExtraWeapons(IEntityResourceManifest* manifest);
 static bool g_ZMPistolChosen[MAX_PLAYERS]{};
 static int g_ZMAdrenalineUsed[MAX_PLAYERS]{};
@@ -398,7 +399,7 @@ void ZM_OnRoundStart(IGameEvent* pEvent)
     StartPaidWeaponSystem();
 	ZM_NightfallStartRound();
     CTimer::Create(0.3f,TIMERFLAG_MAP|TIMERFLAG_ROUND,[](){
-        if(g_ZMRoundState==EZMRoundState::ROUND_START) ZM_UserAudioAll("zmms.audio.round.start");
+        if(g_ZMRoundState==EZMRoundState::ROUND_START) ZM_UserAudioAll("nightfall.round.start");
         return -1.f;
     });
     CTimer::Create(0.09f,TIMERFLAG_MAP|TIMERFLAG_ROUND,[](){
@@ -1245,7 +1246,7 @@ void ZM_StartInitialCountdown()
         // into PCM16/44.1 kHz in the Workshop source package.
         if(g_iInfectionCountDown>=1 && g_iInfectionCountDown<=10)
         {
-            const std::string sound=std::string("zmms.audio.countdown_")+
+            const std::string sound=std::string("nightfall.round.countdown_")+
                 (g_iInfectionCountDown<10?"0":"")+std::to_string(g_iInfectionCountDown);
             ZM_UserAudioAll(sound.c_str());
         }
@@ -1630,7 +1631,13 @@ void ZM_OnPlayerDeath(IGameEvent* pEvent)
 		return;
 
 	ZMMS_RewardKill(pEvent);
-	ZM_CheckTeamWinConditions(pVictimPawn->m_iTeamNum() == CS_TEAM_T ? CS_TEAM_CT : CS_TEAM_T);
+    if(pVictimPawn->m_iTeamNum()==CS_TEAM_T && g_ZMRoundState==EZMRoundState::POST_INFECTION){
+        CTimer::Create(0.f,TIMERFLAG_MAP|TIMERFLAG_ROUND,[](){
+            if(g_ZMRoundState==EZMRoundState::POST_INFECTION) ZM_CheckTeamWinConditions(CS_TEAM_CT);
+            return -1.f;
+        });
+    }
+    ZM_CheckTeamWinConditions(pVictimPawn->m_iTeamNum() == CS_TEAM_T ? CS_TEAM_CT : CS_TEAM_T);
 
 	if (pVictimPawn->m_iTeamNum() == CS_TEAM_T && g_ZMRoundState == EZMRoundState::POST_INFECTION)
 		pVictimPawn->EmitSound("zr.amb.zombie_die");
@@ -1761,6 +1768,7 @@ void ZM_FinishRound(int iTeamNum)
 		return;
 	g_ZMRoundState = EZMRoundState::ROUND_END;
     ZM_NightfallCloseAll();
+    ZM_ClearPaidShots();
 	g_NightfallWinnerTeam = iTeamNum;
 	g_NightfallWinnerUntil = g_flUniversalTime + 3.5f;
 	g_NightfallInfectionRemaining = 0;
@@ -2157,6 +2165,9 @@ static constexpr NightfallExtraWeapon_t g_NightfallExtraWeapons[] = {
 static constexpr int gunCount=sizeof(g_NightfallExtraWeapons)/sizeof(g_NightfallExtraWeapons[0]);
 static CHandle<CBasePlayerWeapon> g_paidWeapon[MAX_PLAYERS][gunCount];
 static float g_nextPaidShot[MAX_PLAYERS][gunCount]{};
+static constexpr int magazineSize[]={6,30,1,12,12,36,30,6,1};
+static int g_magazine[MAX_PLAYERS][gunCount]{};
+static int g_displayAmmo[MAX_PLAYERS]{};
 static CHandle<CBaseEntity> g_projectiles;
 static constexpr const char* boltModel="models/weapons/weapon_crossbow/weapon_crossbow_bolt.vmdl";
 static constexpr const char* rocketModel="models/weapons/weapon_rpg/rpg_rocket.vmdl";
@@ -2182,6 +2193,15 @@ static void SetWeaponHud(CCSPlayerController* p,int gun)
         pawn->m_iHideHUD=pawn->m_iHideHUD() | 1u;
         g_hiddenWeaponList[slot].Set(pawn);
     }
+    if(hud && gun>=0){
+        int ammo=g_magazine[slot][gun];
+        int value=ammo==0?-std::max(1,(int)std::ceil(g_nextPaidShot[slot][gun]-g_flUniversalTime)):ammo;
+        if(g_hudGun[slot]!=gun || g_displayAmmo[slot]!=value){
+            const std::string label=ammo?std::to_string(ammo)+" / "+std::to_string(magazineSize[gun]):"READY IN "+std::to_string(-value)+"s";
+            hud->SetDialogVariableString("PaidAmmo"+std::to_string(gun),"paidAmmo",label,p);
+            g_displayAmmo[slot]=value;
+        }
+    }
     if(!hud || g_hudGun[slot]==gun) return;
     int old=g_hudGun[slot];
     if(old>=0) hud->SetHasClass("PaidGun"+std::to_string(old),"equipped",false,p);
@@ -2189,6 +2209,9 @@ static void SetWeaponHud(CCSPlayerController* p,int gun)
     g_hudGun[slot]=gun;
 }
 
+static void ZM_ClearPaidShots() {
+    if(auto* runtime=g_projectiles.Get()) runtime->AcceptInput("RunScriptInput","ceasefire",runtime,runtime);
+}
 static void StartPaidWeaponSystem()
 {
     if(!g_pFullFileSystem || !g_pFullFileSystem->FileExists("maps/scripts/nightfall_ballistics.vjs_c","GAME")) return;
@@ -2227,6 +2250,8 @@ static void StartPaidWeaponSystem()
             if(active && pawn->IsAlive() && pawn->m_iTeamNum()==CS_TEAM_CT){
                 for(int j=0;j<gunCount;j++) if(active==g_paidWeapon[slot][j].Get()){gun=j;break;}
             }
+            if(gun>=0 && !g_magazine[slot][gun] && g_flUniversalTime>=g_nextPaidShot[slot][gun])
+                g_magazine[slot][gun]=magazineSize[gun];
             SetWeaponHud(p,gun);
             if(gun<0) continue;
             active->Disarm();
@@ -2243,13 +2268,27 @@ static void StartPaidWeaponSystem()
                 kv->SetVector("origin",pawn->GetEyePosition());
                 visual=g_pEntitySystem->SpawnEntityByClassname<CBaseEntity>("prop_dynamic_override",kv);
                 if(!visual) continue;
+                if(gun==8){
+                    CHandle<CBaseEntity> missile=visual->GetHandle();
+                    CTimer::Create(0.03f,TIMERFLAG_MAP|TIMERFLAG_ROUND,[missile](){
+                        auto* entity=missile.Get();
+                        if(!entity) return -1.f;
+                        if(!entity->GetName() || V_strcmp(entity->GetName(),"nf_rocket_impact")) return 0.03f;
+                        entity->EmitSound("nightfall.weapon.blast");
+                        ZM_DrawNapalmImpact(entity->GetAbsOrigin());
+                        entity->Remove();
+                        return -1.f;
+                    });
+                }
                 // Also clean up on script failure or map round termination.
                 UTIL_AddEntityIOEvent(visual,"Kill",nullptr,nullptr,variant_t(""),5.f);
             }
             const std::string input="fire"+std::to_string(gun);
             runtime->AcceptInput("RunScriptInput",input.c_str(),pawn,visual?visual:static_cast<CBaseEntity*>(active));
             pawn->EmitSound(item.sound);
-            g_nextPaidShot[slot][gun]=g_flUniversalTime+item.interval;
+            --g_magazine[slot][gun];
+            const float reload=gun==2 || gun==8 ? item.interval : 2.3f;
+            g_nextPaidShot[slot][gun]=g_flUniversalTime+(g_magazine[slot][gun]?item.interval:reload);
         }
         return 0.015625f;
     });
@@ -3044,6 +3083,7 @@ static bool ZM_BuyNightfallExtraWeapon(CCSPlayerController* p, int num)
     ZM_TrackPurchasedViewModel(p, weapon, item.modelPath);
     weapon->Disarm();
     g_paidWeapon[slot][index].Set(weapon);
+    g_magazine[slot][index]=magazineSize[index];
     g_paidMask[slot]|=1u<<index;
     if(id) g_roundPurchases[id]=g_paidMask[slot];
     p->m_pInGameMoneyServices->m_iAccount=p->m_pInGameMoneyServices->m_iAccount-item.price;
