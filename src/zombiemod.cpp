@@ -33,6 +33,7 @@
 #include "entity/lights.h"
 #include "entity/services.h"
 #include "eventlistener.h"
+#include "filesystem.h"
 #include "hud_manager.h"
 #include "leader.h"
 #include "networksystem/inetworkmessages.h"
@@ -2868,6 +2869,12 @@ static bool ZM_BuyNightfallExtraWeapon(CCSPlayerController* p, int num)
     }
 
     const auto& item=g_NightfallExtraWeapons[num-9];
+    const std::string compiledModel = std::string(item.modelPath) + "_c";
+    if (!g_pFullFileSystem || !g_pFullFileSystem->FileExists(compiledModel.c_str(), "GAME"))
+    {
+        ClientPrint(p, HUD_PRINTTALK, ZM_PREFIX "This weapon model is missing from the mounted Workshop addon. No money charged.");
+        return false;
+    }
     if(!ZM_CanPay(p,item.price)) return false;
     const WeaponInfo_t* info=FindWeaponInfoByClass(item.donorClass);
     if(!info || !g_pZRWeaponConfig || !g_pZRWeaponConfig->FindWeapon(item.donorClass))
