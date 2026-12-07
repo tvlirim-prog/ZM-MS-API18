@@ -210,7 +210,8 @@ void TeleportFlashLight(CCSPlayerPawn* pPawn, CBaseEntity* pLight, float flDista
 	pLight->Teleport(&origin, &angOverride, nullptr);
 
 	pLight->SetParent(pPawn);
-	pLight->AcceptInput("SetParentAttachmentMaintainOffset", g_cvarFlashLightAttachment.Get().String());
+	if (pPawn->m_iTeamNum() != CS_TEAM_T)
+		pLight->AcceptInput("SetParentAttachmentMaintainOffset", g_cvarFlashLightAttachment.Get().String());
 }
 
 void ZEPlayer::SpawnFlashLight()
@@ -261,6 +262,9 @@ void ZEPlayer::ToggleFlashLight()
 	// light_barn flashlight
 	if (!GetFlashLight())
 		SpawnFlashLight();
+
+	if (!GetFlashLight())
+		return;
 
 	GetFlashLight()->AcceptInput(m_hFlashLight->m_bEnabled ? "Disable" : "Enable");
 

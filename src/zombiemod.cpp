@@ -207,6 +207,8 @@ static bool g_ZMUnlimitedClip[MAX_PLAYERS]{};
 static bool g_ZMNoRecoil[MAX_PLAYERS]{};
 // NIGHTFALL V5.7: prevent changing free loadout more than once per round.
 static bool g_ZMRifleChosen[MAX_PLAYERS]{};
+static bool g_ZMPaidWeaponBought[MAX_PLAYERS]{};
+static void ZM_PrecacheExtraWeapons(IEntityResourceManifest* manifest);
 static bool g_ZMPistolChosen[MAX_PLAYERS]{};
 static int g_ZMAdrenalineUsed[MAX_PLAYERS]{};
 static bool g_ZMAdrenalineActive[MAX_PLAYERS]{};
@@ -220,6 +222,7 @@ void ZM_Precache(IEntityResourceManifest* pResourceManifest)
 {
 	g_pZRPlayerClassManager->LoadPlayerClass(EZRGameMode::GAMEMODE_ZM);
 	g_pZRPlayerClassManager->PrecacheModels(pResourceManifest);
+	ZM_PrecacheExtraWeapons(pResourceManifest);
 
 	pResourceManifest->AddResource(g_cvarZMHumanWinOverlayParticle.Get().String());
 	pResourceManifest->AddResource(g_cvarZMZombieWinOverlayParticle.Get().String());
@@ -384,7 +387,10 @@ void ZM_OnRoundStart(IGameEvent* pEvent)
 	g_ZMSpecialController = CHandle<CCSPlayerController>();
     ZM_SetupRespawnToggler();
 	ZM_NightfallStartRound();
-    ZM_UserAudioAll("zmms.audio.round.start");
+    CTimer::Create(0.3f,TIMERFLAG_MAP|TIMERFLAG_ROUND,[](){
+        if(g_ZMRoundState==EZMRoundState::ROUND_START) ZM_UserAudioAll("zmms.audio.round.start");
+        return -1.f;
+    });
     CTimer::Create(0.09f,TIMERFLAG_MAP|TIMERFLAG_ROUND,[](){
         if(!GetGlobals())return 0.09f;
         for(int slot=0;slot<GetGlobals()->maxClients;slot++)
@@ -1090,18 +1096,6 @@ void ZM_InitialInfection()
 				g_ZMRoundState = EZMRoundState::POST_INFECTION;
                 if (roll == 0)
 				{
-					if (auto* ze = chosen->GetZEPlayer())
-					{
-						
-						// Use the game's existing light_barn flashlight for a
-						// private light in dark areas, not a missing particle.
-						if (g_cvarFlashLightEnable.Get() == 1)
-						{
-							ze->SpawnFlashLight();
-							if (auto* light = ze->GetFlashLight())
-								light->AcceptInput("Enable");
-						}
-					}
 					ClientPrintAll(HUD_PRINTTALK, ZM_PREFIX "DEMON IS UNLEASHED! Survive the Marauder.");
 					ZM_NightfallAnnounceOutbreak("DEMON IS UNLEASHED! RUN!",
 						chosen->GetPlayerName(), "IS THE DEMON");
@@ -1237,7 +1231,8 @@ void ZM_StartInitialCountdown()
         // into PCM16/44.1 kHz in the Workshop source package.
         if(g_iInfectionCountDown>=1 && g_iInfectionCountDown<=10)
         {
-            const std::string sound="zmms.audio.countdown."+std::to_string(g_iInfectionCountDown);
+            const std::string sound=std::string("zmms.audio.countdown_")+
+                (g_iInfectionCountDown<10?"0":"")+std::to_string(g_iInfectionCountDown);
             ZM_UserAudioAll(sound.c_str());
         }
 
@@ -1630,7 +1625,7 @@ void ZM_OnPlayerDeath(IGameEvent* pEvent)
 	CHandle<CCSPlayerController> handle = pVictimController->GetHandle();
 	CTimer::Create(g_cvarZMRespawnDelay.Get() < 0.0f ? 2.0f : g_cvarZMRespawnDelay.Get(), TIMERFLAG_MAP | TIMERFLAG_ROUND, [handle]() {
 		CCSPlayerController* pController = (CCSPlayerController*)handle.Get();
-		if (!pController || !g_bRespawnEnabled || pController->m_iTeamNum < CS_TEAM_T)
+		if (!pController || g_ZMRoundState == EZMRoundState::ROUND_END || !g_bRespawnEnabled || pController->m_iTeamNum < CS_TEAM_T)
 			return -1.0f;
 		pController->Respawn();
 		return -1.0f;
@@ -1672,7 +1667,7 @@ bool ZM_IsTeamAlive(int iTeamNum)
 // check whether a team has won the round, if so, end the round and incre score
 bool ZM_CheckTeamWinConditions(int iTeamNum)
 {
-	if (g_ZMRoundState == EZMRoundState::ROUND_END || (iTeamNum == CS_TEAM_CT && g_bRespawnEnabled) || (iTeamNum != CS_TEAM_T && iTeamNum != CS_TEAM_CT))
+	if (g_ZMRoundState == EZMRoundState::ROUND_END || (iTeamNum == CS_TEAM_CT && (g_ZMRoundState != EZMRoundState::POST_INFECTION || !ZM_IsTeamAlive(CS_TEAM_CT))) || (iTeamNum != CS_TEAM_T && iTeamNum != CS_TEAM_CT))
 		return false;
 
 	// check the opposite team
@@ -1754,10 +1749,7 @@ void ZM_FinishRound(int iTeamNum)
 	// local to each listener instead of relying on one distant emitter.
 	if (g_cvarZMRoundWinSounds.Get() && GetGlobals() && (iTeamNum == CS_TEAM_T || iTeamNum == CS_TEAM_CT))
 	{
-		const bool workshopAudio=g_cvarZMUserAudio.Get() && g_cvarZMNightfallWorkshop.Get();
-        const char* event=workshopAudio?
-            (iTeamNum==CS_TEAM_T?"zmms.audio.win.zombies":"zmms.audio.win.humans"):
-            (iTeamNum==CS_TEAM_T?"zr.amb.scream":"zr.amb.zombie_die");
+		const char* event=iTeamNum==CS_TEAM_T?"zr.amb.scream":"zr.amb.zombie_die";
 		for (int slot = 0; slot < GetGlobals()->maxClients; slot++)
 		{
 			auto* player = CCSPlayerController::FromSlot(slot);
@@ -2140,6 +2132,11 @@ static const NightfallExtraWeapon_t g_NightfallExtraWeapons[] = {
     {"LAMBDA SG556", "weapon_sg556", "models/weapons/weapon_sg556_custom/weapon_sg556_custom.vmdl", 35, 100},
     {"SPAS-12", "weapon_nova", "models/weapons/weapon_spas12/weapon_spas12.vmdl", 35, 250}
 };
+static void ZM_PrecacheExtraWeapons(IEntityResourceManifest* manifest)
+{
+    for (const auto& item : g_NightfallExtraWeapons)
+        manifest->AddResource(item.modelPath);
+}
 static float g_NightfallLastHitTime[MAX_PLAYERS] = {};
 
 static CHandle<CCSPlayerController> g_observed[MAX_PLAYERS];
@@ -2154,6 +2151,7 @@ static void ZM_NightfallOnClientJoin(int slot)
     g_ZMUnlimitedClip[slot]=false;
     g_ZMNoRecoil[slot]=false;
     g_ZMRifleChosen[slot]=false;
+    g_ZMPaidWeaponBought[slot]=false;
     g_ZMPistolChosen[slot]=false;
     g_ZMAdrenalineUsed[slot]=0;
     g_ZMAdrenalineActive[slot]=false;
@@ -2318,7 +2316,7 @@ static void ZM_NightfallRefresh(CCSPlayerController* p)
         "PAGE "+std::to_string(current+1)+" / "+std::to_string(pages),p);
     ui->SetHasClass("BtnPagePrev","disabled",current==0,p);
     ui->SetHasClass("BtnPageNext","disabled",current+1>=pages,p);
-    const bool rifleLocked=(page==EZMMenu::Guns || page==EZMMenu::ExtraWeapons) && g_ZMRifleChosen[slot];
+    const bool rifleLocked=page==EZMMenu::Guns && g_ZMRifleChosen[slot];
     const bool pistolLocked=page==EZMMenu::Pistols && g_ZMPistolChosen[slot];
     ui->SetDialogVariableString("PageSubtitle","pageSubtitle",
         rifleLocked?"RIFLE ALREADY SELECTED THIS ROUND":
@@ -2363,7 +2361,8 @@ static void ZM_NightfallRefresh(CCSPlayerController* p)
     {
         const int index=current*kNightfallPageSize+i;
         const bool visible=index<count;
-        const bool locked=rifleLocked || pistolLocked || (page==EZMMenu::Vip && index>=2 && g_ZMRifleChosen[slot]);
+        const bool extraLocked=page==EZMMenu::ExtraWeapons && (index<8 ? g_ZMRifleChosen[slot] : g_ZMPaidWeaponBought[slot] || index==16);
+        const bool locked=extraLocked || rifleLocked || pistolLocked || (page==EZMMenu::Vip && index>=2 && g_ZMRifleChosen[slot]);
         const std::string n=std::to_string(i+1);
         ui->SetDialogVariableString("OptionText"+n,"optionText"+n,
             visible ? (locked ? "[LOCKED] " : "") + ZM_NightfallEntry(page,index,p) : "",p);
@@ -2547,6 +2546,7 @@ static void ZM_NightfallStartRound()
         g_ZMUnlimitedClip[i]=false;
         g_ZMNoRecoil[i]=false;
         g_ZMRifleChosen[i]=false;
+        g_ZMPaidWeaponBought[i]=false;
         g_ZMPistolChosen[i]=false;
         g_ZMAdrenalineUsed[i]=0;
         g_ZMAdrenalineActive[i]=false;
@@ -2809,6 +2809,43 @@ static float ZM_SpecialItemThink()
     }
     return 0.12f;
 }
+static void ZM_TrackPurchasedViewModel(CCSPlayerController* player, CBasePlayerWeapon* weapon, const char* model)
+{
+    const CHandle<CCSPlayerController> owner = player->GetHandle();
+    const CHandle<CBaseEntity> purchased = weapon->GetHandle();
+    CTimer::Create(0.1f, TIMERFLAG_MAP | TIMERFLAG_ROUND, [owner, purchased, model, applied = false]() mutable {
+        auto* controller = owner.Get();
+        auto* pawn = controller ? controller->GetPlayerPawn() : nullptr;
+        auto* entity = purchased.Get();
+        if (!pawn || !pawn->IsAlive() || pawn->m_iTeamNum() != CS_TEAM_CT || !entity)
+            return -1.f;
+        auto* weapons = pawn->m_pWeaponServices();
+        if (!weapons || weapons->m_hActiveWeapon().Get() != entity)
+        {
+            applied = false;
+            return 0.1f;
+        }
+        if (applied) return 0.1f;
+
+        static const int servicesOffset = schema::GetOffset("CCSPlayerPawnBase",
+            hash_32_fnv1a_const("CCSPlayerPawnBase"), "m_pViewModelServices", hash_32_fnv1a_const("m_pViewModelServices")).offset;
+        static const int modelsOffset = schema::GetOffset("CCSPlayer_ViewModelServices",
+            hash_32_fnv1a_const("CCSPlayer_ViewModelServices"), "m_hViewModel", hash_32_fnv1a_const("m_hViewModel")).offset;
+        static const int weaponOffset = schema::GetOffset("CBaseViewModel",
+            hash_32_fnv1a_const("CBaseViewModel"), "m_hWeapon", hash_32_fnv1a_const("m_hWeapon")).offset;
+        if (servicesOffset <= 0 || modelsOffset <= 0 || weaponOffset <= 0) return -1.f;
+        auto services = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(pawn) + servicesOffset);
+        if (!services) return 0.1f;
+        auto* view = reinterpret_cast<CHandle<CBaseEntity>*>(services + modelsOffset)->Get();
+        if (!view || reinterpret_cast<CHandle<CBasePlayerWeapon>*>(
+            reinterpret_cast<uintptr_t>(view) + weaponOffset)->Get() != entity)
+            return 0.1f;
+        static_cast<CBaseModelEntity*>(view)->SetModel(model);
+        applied = true;
+        return 0.1f;
+    });
+}
+
 static bool ZM_BuyNightfallExtraWeapon(CCSPlayerController* p, int num)
 {
     if(!ZM_Allowed(p,false)) return false;
@@ -2823,15 +2860,15 @@ static bool ZM_BuyNightfallExtraWeapon(CCSPlayerController* p, int num)
         return false;
     }
     if(num<9 || num>16) return false;
-    if(g_ZMRifleChosen[slot])
+    if(g_ZMPaidWeaponBought[slot])
     {
-        ClientPrint(p,HUD_PRINTTALK,ZM_PREFIX "You have already selected a rifle or extra weapon this round.");
+        ClientPrint(p,HUD_PRINTTALK,ZM_PREFIX "You already bought an extra weapon this round.");
         ZM_UserAudioOne(p,"zmms.audio.ui.no");
         return false;
     }
 
     const auto& item=g_NightfallExtraWeapons[num-9];
-    if(!g_cvarZMFreeRoundGuns.Get() && !ZM_CanPay(p,item.price)) return false;
+    if(!ZM_CanPay(p,item.price)) return false;
     const WeaponInfo_t* info=FindWeaponInfoByClass(item.donorClass);
     if(!info || !g_pZRWeaponConfig || !g_pZRWeaponConfig->FindWeapon(item.donorClass))
     {
@@ -2861,11 +2898,11 @@ static bool ZM_BuyNightfallExtraWeapon(CCSPlayerController* p, int num)
     }
 
     weapon->SetModel(item.modelPath);
+    ZM_TrackPurchasedViewModel(p, weapon, item.modelPath);
     g_hNightfallExtraWeapon[slot].Set(weapon);
     g_flNightfallExtraWeaponDamage[slot]=static_cast<float>(item.damage);
-    g_ZMRifleChosen[slot]=true;
-    if(!g_cvarZMFreeRoundGuns.Get())
-        p->m_pInGameMoneyServices->m_iAccount=p->m_pInGameMoneyServices->m_iAccount-item.price;
+    g_ZMPaidWeaponBought[slot]=true;
+    p->m_pInGameMoneyServices->m_iAccount=p->m_pInGameMoneyServices->m_iAccount-item.price;
     ClientPrint(p,HUD_PRINTTALK,ZM_PREFIX "Equipped %s for $%d (%d damage per hit).",
         item.name,item.price,item.damage);
     return true;
@@ -3147,6 +3184,18 @@ static void ZM_NightfallClick(CCSPlayerController* p,CCSCustomHudLayout* layout,
             ZM_NightfallPlayMenuSound(p,true);
             ZM_Select(p,option);
         }
+    }
+}
+extern CConVar<bool> g_cvarFlashLightTransmitOthers;
+CON_COMMAND_CHAT(zlight, "- Toggle your private zombie light")
+{
+    if (!ZM_Valid(player) || player->m_iTeamNum() != CS_TEAM_T ||
+        !player->GetPlayerPawn() || !player->GetPlayerPawn()->IsAlive() ||
+        g_cvarFlashLightEnable.Get() != 1 || g_cvarFlashLightTransmitOthers.Get()) return;
+    if (auto* ze = player->GetZEPlayer())
+    {
+        if (!ze->GetFlashLight()) ze->SpawnFlashLight();
+        if (ze->GetFlashLight()) ze->ToggleFlashLight();
     }
 }
 CON_COMMAND_CHAT(flashlight,"- Toggle your flashlight") {
