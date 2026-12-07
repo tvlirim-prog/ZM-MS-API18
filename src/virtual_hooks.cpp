@@ -362,7 +362,10 @@ KHook::Return<void> Hook_ClientCommand(IServerGameClients* pThis, CPlayerSlot sl
 			return {KHook::Action::Supersede};
 	}
 
-	// Suppress voice/chat radio commands but keep player_ping completely untouched.
+	extern bool ZM_ToggleVision(CCSPlayerController*);
+    if(g_cvarZMEnable.Get() && slot!=-1 && !V_stricmp(args.Arg(0),"nightvision") &&
+       ZM_ToggleVision(CCSPlayerController::FromSlot(slot))) return {KHook::Action::Supersede};
+    // Suppress voice/chat radio commands but keep player_ping completely untouched.
     if(g_cvarZMEnable.Get() && g_cvarZMBlockRadios.Get() && slot != -1)
     {
         const char* radioCmd=args.Arg(0);
@@ -743,7 +746,17 @@ KHook::Return<void> Hook_CheckTransmit_Post(ISource2GameEntities* pThis, CCheckT
 			if (!pController || pController->m_bIsHLTV || j == pInfo->m_nPlayerSlot.Get())
 				continue;
 
-			// Don't transmit other players' flashlights
+			// A zombie's red light is shared only with its current observer.
+            extern CBarnLight* ZM_VisionLight(int);
+            if (auto* light=ZM_VisionLight(j)){
+                auto* self=pSelfController->GetPawn();
+                auto* obs=self && pSelfController->GetPawnState()==STATE_OBSERVER_MODE ? self->m_pObserverServices() : nullptr;
+                if(!obs || obs->m_hObserverTarget().Get()!=pController->GetPlayerPawn()){
+                    pInfo->m_pTransmitEntity->Clear(light->entindex());
+                    pInfo->m_pNonTransmitEntity->Set(light->entindex());
+                }
+            }
+            // Don't transmit other players' flashlights
 			CBarnLight* pFlashLight = pController->IsConnected() ? g_playerManager->GetPlayer(j)->GetFlashLight() : nullptr;
 
 			if (!g_cvarFlashLightTransmitOthers.Get() && pFlashLight)
