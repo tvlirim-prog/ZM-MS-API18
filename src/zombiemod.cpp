@@ -33,7 +33,7 @@
 #include "entity/lights.h"
 #include "entity/services.h"
 #include "eventlistener.h"
-#include "filesystem.h"
+#include "filesystem/ifilesystem.h"
 #include "hud_manager.h"
 #include "leader.h"
 #include "networksystem/inetworkmessages.h"
